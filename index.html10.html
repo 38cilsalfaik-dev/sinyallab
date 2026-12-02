@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SinyalLab</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#0f1115">
+<style>
+:root{--bg:#0f1115;--card:#181b22;--tx:#e8eaed;--mut:#8b919c;--ac:#4f9cf9;--g:#34c38f;--r:#f46a6a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px system-ui,sans-serif;padding:12px 12px 80px}
+h1{font-size:18px;margin:4px 0 10px}
+.card{background:var(--card);border-radius:12px;padding:12px;margin-bottom:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1 1 45%}
+label{font-size:12px;color:var(--mut);display:block;margin-bottom:3px}
+input,select{width:100%;padding:9px;border-radius:8px;border:1px solid #2a2f3a;background:#0f1115;color:var(--tx);font-size:15px}
+button{padding:11px;border:0;border-radius:8px;background:var(--ac);color:#fff;font-size:15px;width:100%;margin-top:8px}
+button.sec{background:#2a2f3a}
+.tabs{display:flex;gap:6px;margin-bottom:10px}.tabs button{margin:0;background:#2a2f3a}.tabs button.on{background:var(--ac)}
+pre{white-space:pre-wrap;font:12.5px ui-monospace,monospace;margin:0;color:#cfd3da}
+.buy{color:var(--g);font-weight:600}.sell{color:var(--r);font-weight:600}.mut{color:var(--mut);font-size:12px}
+.warn{font-size:11.5px;color:var(--mut);margin-top:14px}
+</style></head><body>
+<h1>SinyalLab <span class="mut">gerçek veri · eğitim amaçlı</span></h1>
+
+<div class="card"><div class="row">
+<div><label>Sembol (Binance)</label><input id="sym" value="BTCUSDT" autocapitalize="characters"></div>
+<div><label>Periyot</label><select id="int"><option>1m</option><option>5m</option><option selected>15m</option><option>30m</option><option>1h</option><option>4h</option></select></div>
+<div><label>Strateji</label><select id="str"><option value="bb_rsi">Bollinger + RSI</option><option value="ema_cross">EMA 9/21 kesişim</option><option value="macd">MACD kesişim</option></select></div>
+<div><label>Tutma (mum)</label><input id="hold" type="number" value="4" min="1"></div>
+<div><label>Komisyon %</label><input id="fee" type="number" value="0.1" step="0.01"></div>
+<div><label>EMA200 filtresi</label><select id="trend"><option value="0">Kapalı</option><option value="1">Açık</option></select></div>
+</div></div>
+
+<div class="tabs"><button class="on" data-t="sig">Sinyal</button><button data-t="bt">Backtest</button><button data-t="pp">Paper</button></div>
+
+<div id="sig" class="card"><button onclick="checkSignal()">Şimdi kontrol et</button>
+<button class="sec" id="autoBtn" onclick="toggleAuto()">Otomatik takip: kapalı</button>
+<div id="sigOut" style="margin-top:10px"></div></div>
+
+<div id="bt" class="card" style="display:none"><button onclick="runBt()">Backtest çalıştır (5000 mum)</button>
+<button class="sec" onclick="runBt(true)">3 stratejiyi karşılaştır</button>
+<pre id="btOut" style="margin-top:10px"></pre></div>
+
+<div id="pp" class="card" style="display:none">
+<div id="ppOut"></div>
+<button onclick="togglePaper()" id="ppBtn">Paper trading: kapalı</button>
+<button class="sec" onclick="resetPaper()">Sanal hesabı sıfırla (1000)</button></div>
+
+<div class="warn">Yatırım tavsiyesi değildir. Backtest geleceği garanti etmez. Uygulama açıkken çalışır; kapalıyken sinyal üretmez.</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const SEC={"1m":60,"5m":300,"15m":900,"30m":1800,"1h":3600,"4h":14400};
+const NAMES={bb_rsi:"Bollinger+RSI",ema_cross:"EMA kesişim",macd:"MACD"};
+const cfg=()=>({sym:$("sym").value.trim().toUpperCase(),int:$("int").value,str:$("str").value,
+  hold:Math.max(1,+$("hold").value||4),fee:(+$("fee").value||0)/100,trend:$("trend").value==="1"});
+
+document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll(".tabs button").forEach(x=>x.classList.toggle("on",x===b));
+  ["sig","bt","pp"].forEach(t=>$(t).style.display=t===b.dataset.t?"block":"none");
+  if(b.dataset.t==="pp")renderPaper();});
+
+// ---------- veri
+async function fetchK(sym,int,limit,end){
+  let u=`https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${int}&limit=${limit}`+(end?`&endTime=${end}`:"");
+  const r=await fetch(u); if(!r.ok) throw new Error("Veri alınamadı ("+r.status+"). Sembolü kontrol et.");
+  return (await r.json()).map(k=>({t:k[0],c:+k[4],ct:k[6]}));
+}
+async function history(sym,int,total){
+  let all=[],end=null;
+  while(all.length<total){const k=await fetchK(sym,int,1000,end); if(!k.length)break;
+    all=k.concat(all); end=k[0].t-1;}
+  return all.slice(-total);
+}
+// ---------- göstergeler
+function ema(a,span){const al=2/(span+1),o=[a[0]];for(let i=1;i<a.length;i++)o.push(al*a[i]+(1-al)*o[i-1]);return o;}
+function rsi(c,n=14){const o=[NaN];let u=0,d=0;
+  for(let i=1;i<c.length;i++){const df=c[i]-c[i-1],up=Math.max(df,0),dn=Math.max(-df,0);
+    if(i===1){u=up;d=dn}else{u=u+(up-u)/n;d=d+(dn-d)/n}
+    o.push(d===0?100:100-100/(1+u/d));}return o;}
+function bands(c,n=20,k=2){const lo=[],hi=[];for(let i=0;i<c.length;i++){
+  if(i<n-1){lo.push(NaN);hi.push(NaN);continue}
+  const w=c.slice(i-n+1,i+1),m=w.reduce((a,b)=>a+b)/n,sd=Math.sqrt(w.reduce((a,b)=>a+(b-m)**2,0)/(n-1));
+  lo.push(m-k*sd);hi.push(m+k*sd);}return{lo,hi};}
+function signals(c,strategy,trend){
+  const n=c.length,s=new Array(n).fill(0),e200=ema(c,200);
+  if(strategy==="bb_rsi"){const r=rsi(c),b=bands(c);
+    for(let i=0;i<n;i++){if(c[i]<b.lo[i]&&r[i]<30)s[i]=1;else if(c[i]>b.hi[i]&&r[i]>70)s[i]=-1;}}
+  else{let d;
+    if(strategy==="ema_cross"){const f=ema(c,9),sl=ema(c,21);d=f.map((v,i)=>v-sl[i]);}
+    else{const e26=ema(c,26),m=ema(c,12).map((v,i)=>v-e26[i]);const sg=ema(m,9);d=m.map((v,i)=>v-sg[i]);}
+    for(let i=1;i<n;i++){if(d[i]>0&&d[i-1]<=0)s[i]=1;else if(d[i]<0&&d[i-1]>=0)s[i]=-1;}}
+  if(trend)for(let i=0;i<n;i++){if(s[i]===1&&c[i]<e200[i])s[i]=0;if(s[i]===-1&&c[i]>e200[i])s[i]=0;}
+  return s;
+}
+// ---------- sinyal
+let lastSig=null,auto=null;
+async function latest(){const C=cfg();let k=await fetchK(C.sym,C.int,400);
+  k=k.filter(x=>x.ct<Date.now());const c=k.map(x=>x.c),s=signals(c,C.str,C.trend);
+  return{k,c,s,C};}
+async function checkSignal(){
+  try{const{k,c,s,C}=await latest(),i=c.length-1;let h="";
+    const lab=v=>v===1?'<span class="buy">AL</span>':v===-1?'<span class="sell">SAT</span>':'sinyal yok';
+    h+=`<div><b>${C.sym}</b> ${C.int} · ${NAMES[C.str]}<br>Son kapanan mum: ${new Date(k[i].t).toLocaleString()}<br>Fiyat ${c[i].toFixed(4)} → ${lab(s[i])}</div>`;
+    const recent=[];for(let j=i;j>=0&&recent.length<8;j--)if(s[j])recent.push(j);
+    h+='<div class="mut" style="margin-top:8px">Son sinyaller:</div>'+(recent.map(j=>`<div>${new Date(k[j].t).toLocaleString()} · ${lab(s[j])} @ ${c[j].toFixed(4)}</div>`).join("")||"<div>Yok</div>");
+    $("sigOut").innerHTML=h;
+    if(s[i]&&k[i].t!==lastSig){lastSig=k[i].t;if(navigator.vibrate)navigator.vibrate(300);}
+  }catch(e){$("sigOut").textContent="Hata: "+e.message}
+}
+function toggleAuto(){if(auto){clearInterval(auto);auto=null;$("autoBtn").textContent="Otomatik takip: kapalı";}
+  else{checkSignal();auto=setInterval(checkSignal,30000);$("autoBtn").textContent="Otomatik takip: açık (30 sn)";}}
+// ---------- backtest
+function backtest(c,s,hold,fee,a,b){const r=[];let i=a;
+  while(i<b-hold){if(s[i]){r.push(s[i]*(c[i+hold]/c[i]-1)-2*fee);i+=hold}else i++;}return r;}
+function sum(name,r){if(!r.length)return name.padEnd(16)+"işlem yok\n";
+  const m=r.reduce((a,b)=>a+b)/r.length,sd=Math.sqrt(r.reduce((a,b)=>a+(b-m)**2,0)/Math.max(1,r.length-1)),
+  t=sd>0&&r.length>1?m/(sd/Math.sqrt(r.length)):0,w=r.filter(x=>x>0).length/r.length;
+  return `${name.padEnd(16)}n=${r.length} isabet %${(w*100).toFixed(1)}\n${"".padEnd(16)}ort %${(m*100).toFixed(3)} top %${(r.reduce((a,b)=>a+b)*100).toFixed(1)} t=${t.toFixed(2)}\n`;}
+async function runBt(all){$("btOut").textContent="Veri çekiliyor...";
+  try{const C=cfg(),k=await history(C.sym,C.int,5000),c=k.map(x=>x.c),n=c.length,cut=Math.floor(n*.7);
+    let o=`${C.sym} ${C.int} · ${n} mum\n${new Date(k[0].t).toLocaleDateString()} → ${new Date(k[n-1].t).toLocaleDateString()}\n\n`;
+    for(const st of all?Object.keys(NAMES):[C.str]){const s=signals(c,st,C.trend);
+      o+=`--- ${NAMES[st]} ---\n`+sum("Tüm veri",backtest(c,s,C.hold,C.fee,0,n))+sum("İlk %70 (ayar)",backtest(c,s,C.hold,C.fee,0,cut))+sum("Son %30 (test)",backtest(c,s,C.hold,C.fee,cut,n))+"\n";}
+    o+="Yorum: |t|<2 ise sonuç şanstan ayırt edilemez. Son %30 kötüyse strateji aşırı uydurulmuş olabilir.";
+    $("btOut").textContent=o;
+  }catch(e){$("btOut").textContent="Hata: "+e.message}}
+// ---------- paper trading
+const PK="sinyallab_paper";let paperTimer=null;
+const ps=()=>JSON.parse(localStorage.getItem(PK)||'{"balance":1000,"open":null,"history":[]}');
+const save=s=>localStorage.setItem(PK,JSON.stringify(s));
+function renderPaper(){const s=ps(),h=s.history,w=h.filter(x=>x.ret>0).length;
+  $("ppOut").innerHTML=`<div>Bakiye: <b>${s.balance.toFixed(2)}</b> <span class="mut">(sanal)</span></div>
+  <div class="mut">Kapanan işlem: ${h.length}${h.length?` · isabet %${(w/h.length*100).toFixed(0)}`:""}</div>
+  <div style="margin:8px 0">${s.open?`Açık: ${s.open.side===1?"long":"short"} @ ${s.open.price.toFixed(4)}`:"Açık pozisyon yok"}</div>`+
+  h.slice(-6).reverse().map(x=>`<div class="mut">${new Date(x.t).toLocaleString()} ${x.side===1?"long":"short"} ${(x.ret*100).toFixed(2)}%</div>`).join("");}
+async function paperTick(){try{const{k,c,s,C}=await latest(),i=c.length-1,st=ps();
+  if(st.open&&k[i].t-st.open.t>=C.hold*SEC[C.int]*1000){
+    const ret=st.open.side*(c[i]/st.open.price-1)-2*C.fee;st.balance+=st.open.size*ret;
+    st.history.push({t:k[i].t,side:st.open.side,ret});st.open=null;}
+  if(!st.open&&s[i])st.open={t:k[i].t,side:s[i],price:c[i],size:st.balance*0.1};
+  save(st);renderPaper();}catch(e){$("ppOut").textContent="Hata: "+e.message}}
+function togglePaper(){if(paperTimer){clearInterval(paperTimer);paperTimer=null;$("ppBtn").textContent="Paper trading: kapalı";}
+  else{paperTick();paperTimer=setInterval(paperTick,30000);$("ppBtn").textContent="Paper trading: açık (30 sn)";}}
+function resetPaper(){localStorage.removeItem(PK);renderPaper();}
+renderPaper();
+</script></body></html>
